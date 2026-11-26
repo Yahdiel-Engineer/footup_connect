@@ -445,16 +445,84 @@ export async function configureLED(
 // ─── Partie en cours ───
 // Prévient toutes les cibles connectées du début ("jeu:1") ou de la fin ("jeu:0") d'une partie.
 // Hors partie, le firmware n'allume pas l'anneau et n'envoie pas les impacts.
-export async function setGameMode(active: boolean): Promise<void> {
+// targetIds : cibles qui jouent (les autres restent hors partie : éteintes, frappes ignorées).
+export async function setGameMode(active: boolean, targetIds?: string[]): Promise<void> {
   if (!isBLEAvailable()) return;
   const cmd = toBase64(active ? 'jeu:1' : 'jeu:0');
-  await Promise.all(getConnectedTargets().filter(t => t.isReal).map(async t => {
+  const targets = getConnectedTargets().filter(t => t.isReal && (!targetIds || targetIds.includes(t.id)));
+  await Promise.all(targets.map(async t => {
     try {
       await BleManager.writeCharacteristicWithResponseForDevice(t.id, SERVICE_UUID, CHAR_LED_UUID, cmd);
     } catch (e) {
       console.warn(`Commande de partie non envoyée à ${t.id} :`, e);
     }
   }));
+}
+
+// ─── Gestion d'une cible (écran « Mes cibles ») ───
+async function sendCommand(targetId: string, text: string): Promise<boolean> {
+  const t = connectedDevices.get(targetId);
+  if (!isBLEAvailable() || !t?.isReal || t.state !== 'connected') return false;
+  try {
+    await BleManager.writeCharacteristicWithResponseForDevice(targetId, SERVICE_UUID, CHAR_LED_UUID, toBase64(text));
+    return true;
+  } catch (e: any) {
+    console.warn(`Commande "${text}" non envoyée à ${targetId} :`, e?.message || e);
+    return false;
+  }
+}
+
+/** La cible clignote en blanc pendant 3 s pour la retrouver physiquement. */
+export function identifyTarget(targetId: string): Promise<boolean> {
+  return sendCommand(targetId, 'identifier');
+}
+
+/**
+ * Même règle que le firmware : lettres, chiffres, espace, - et _, préfixe « FootUp- »,
+ * 20 caractères au total (le nom doit tenir dans l'annonce Bluetooth de 31 octets).
+ */
+export const TARGET_NAME_MAX = 13;   // caractères après « FootUp- »
+export function normalizeTargetName(raw: string): string {
+  const clean = raw.replace(/[^A-Za-z0-9 _-]/g, '').trim();
+  if (!clean) return '';
+  if (clean.toLowerCase().startsWith('footup')) return clean.slice(0, 20).trim();
+  return `FootUp-${clean.slice(0, TARGET_NAME_MAX).trim()}`;
+}
+
+/**
+ * Renomme la cible : elle garde le nom en mémoire et redémarre pour l'annoncer
+ * (la connexion est donc coupée ; il faut la reconnecter depuis l'accueil).
+ * Nom vide = retour au nom d'origine (FootUp-Cible-XX).
+ */
+export async function renameTarget(targetId: string, name: string): Promise<boolean> {
+  const t = connectedDevices.get(targetId);
+  const ok = await sendCommand(targetId, `nom:${name.replace(/[^A-Za-z0-9 _-]/g, '').slice(0, 30)}`);
+  const newName = normalizeTargetName(name);
+  if (ok && t && newName) setTarget(targetId, { ...t, name: newName });
+  return ok;
+}
+
+// ─── Allumage d'une cible pendant une partie (modes Flash, Séquence, Mémoire…) ───
+// color = "#RRGGBB" pour allumer, null pour éteindre. Le firmware ignore ces commandes hors partie.
+// Les écritures d'une même cible sont mises à la suite : l'ordre allumer / éteindre est respecté.
+const lightQueues = new Map<string, Promise<void>>();
+export function lightTarget(
+  targetId: string,
+  color: string | null,
+  mode: 'static' | 'blink' | 'pulse' = 'static',
+  brightness = 100,
+): Promise<void> {
+  const t = connectedDevices.get(targetId);
+  if (!isBLEAvailable() || !t?.isReal || t.state !== 'connected') return Promise.resolve();
+  const cmd = toBase64(color ? `${color}:${mode}:${Math.round(brightness)}` : 'off');
+  const previous = lightQueues.get(targetId) ?? Promise.resolve();
+  const next = previous.then(() =>
+    BleManager.writeCharacteristicWithResponseForDevice(targetId, SERVICE_UUID, CHAR_LED_UUID, cmd)
+      .then(() => {})
+      .catch((e: any) => console.warn(`Allumage non envoyé à ${targetId} :`, e?.message || e)),
+  );
+  lightQueues.set(targetId, next);
+  return next;
 }
 
 // ─── Nettoyage ───

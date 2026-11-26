@@ -9,14 +9,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import {
   BLETarget, scanForTargets, connectToTarget, disconnectTarget,
-  isBLEAvailable, requestBLEPermissions, configureLED,
+  isBLEAvailable, requestBLEPermissions, identifyTarget,
   getConnectedTargets, getAllDiscoveredTargets, onTargetsChanged, restoreConnectedTargets
 } from '../../../src/bleService';
 import { COLORS } from '../../../src/colors';
 import api from '../../../src/api';
-
-const LED_COLORS = ['#FF1744', '#00E676', '#448AFF', '#FFD600', '#E040FB', '#FFFFFF'];
-const LED_MODES  = ['static', 'blink', 'pulse', 'off'];
 
 function signalBars(signal: string) {
   const levels = signal === 'Fort' ? 4 : signal === 'Moyen' ? 2 : 1;
@@ -34,7 +31,6 @@ export default function HomeScreen() {
   const [targets,       setTargets]       = useState<BLETarget[]>([]);
   const [scanning,      setScanning]      = useState(false);
   const [user,          setUser]          = useState<any>(null);
-  const [showLed,       setShowLed]       = useState<string | null>(null);
   const [refreshing,    setRefreshing]    = useState(false);
   const [connectingId,  setConnectingId]  = useState<string | null>(null);
 
@@ -152,9 +148,10 @@ export default function HomeScreen() {
     setConnectingId(null);
   };
 
-  const handleLED = async (targetId: string, color: string, mode: string, brightness: number) => {
-    await configureLED(targetId, color, mode, brightness);
-    setTargets(prev => prev.map(t => t.id === targetId ? { ...t, ledColor: color, ledMode: mode, ledBrightness: brightness } : t));
+  // La cible clignote en blanc 3 s : pratique pour savoir laquelle est laquelle
+  const handleIdentify = (targetId: string) => {
+    Haptics.selectionAsync();
+    identifyTarget(targetId);
   };
 
   const handleLaunchSession = () => {
@@ -309,7 +306,12 @@ export default function HomeScreen() {
         {/* ─── Connected Targets ─── */}
         {connectedTargets.length > 0 && (
           <>
-            <Text style={s.sectionTitle}>Cibles connectées</Text>
+            <View style={s.sectionRow}>
+              <Text style={s.sectionTitle}>Cibles connectées</Text>
+              <TouchableOpacity onPress={() => router.push('/(app)/targets' as any)} accessibilityLabel="Gérer mes cibles">
+                <Text style={s.manageLink}>Gérer ›</Text>
+              </TouchableOpacity>
+            </View>
             {connectedTargets.map(target => (
               <View key={target.id} style={[s.targetCard, s.targetCardConnected]}>
                 <View style={s.targetTop}>
@@ -336,11 +338,12 @@ export default function HomeScreen() {
                   </View>
                   <View style={s.targetActions}>
                     <TouchableOpacity
-                      style={s.ledIconBtn}
-                      onPress={() => { setShowLed(showLed === target.id ? null : target.id); Haptics.selectionAsync(); }}
+                      style={s.identifyBtn}
+                      onPress={() => handleIdentify(target.id)}
+                      accessibilityLabel={`Faire clignoter ${target.name}`}
                     >
-                      <View style={[s.ledDot, { backgroundColor: target.ledColor }]} />
-                      <Ionicons name="bulb-outline" size={14} color="rgba(255,255,255,0.5)" />
+                      <Ionicons name="flashlight-outline" size={14} color="rgba(255,255,255,0.7)" />
+                      <Text style={s.identifyText}>Repérer</Text>
                     </TouchableOpacity>
                     <TouchableOpacity style={s.disconnectBtn} onPress={() => handleConnect(target.id)} activeOpacity={0.8} accessibilityLabel="Déconnecter la cible">
                       <Ionicons name="close-circle-outline" size={14} color="#FF5252" />
@@ -349,39 +352,6 @@ export default function HomeScreen() {
                   </View>
                 </View>
 
-                {/* LED Panel */}
-                {showLed === target.id && (
-                  <View style={s.ledPanel}>
-                    <View style={s.ledPanelHeader}>
-                      <Text style={s.ledPanelTitle}>Config LED</Text>
-                      <TouchableOpacity onPress={() => setShowLed(null)}>
-                        <Text style={s.ledPanelClose}>Fermer ↑</Text>
-                      </TouchableOpacity>
-                    </View>
-                    <View style={s.ledColors}>
-                      {LED_COLORS.map(c => (
-                        <TouchableOpacity
-                          key={c}
-                          style={[s.ledColorDot, { backgroundColor: c }, target.ledColor === c && s.ledColorDotActive]}
-                          onPress={() => { handleLED(target.id, c, target.ledMode, target.ledBrightness); Haptics.selectionAsync(); }}
-                        />
-                      ))}
-                    </View>
-                    <View style={s.ledModes}>
-                      {LED_MODES.map(m => (
-                        <TouchableOpacity
-                          key={m}
-                          style={[s.ledModeBtn, target.ledMode === m && s.ledModeBtnActive]}
-                          onPress={() => { handleLED(target.id, target.ledColor, m, target.ledBrightness); Haptics.selectionAsync(); }}
-                        >
-                          <Text style={[s.ledModeText, target.ledMode === m && s.ledModeTextActive]}>
-                            {m === 'static' ? 'Fixe' : m === 'blink' ? 'Cligno.' : m === 'pulse' ? 'Pulse' : 'Off'}
-                          </Text>
-                        </TouchableOpacity>
-                      ))}
-                    </View>
-                  </View>
-                )}
               </View>
             ))}
           </>
@@ -515,8 +485,10 @@ const s = StyleSheet.create({
   verifiedBadge:      { flexDirection: 'row', alignItems: 'center', gap: 3, backgroundColor: 'rgba(30,215,96,0.1)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, borderWidth: 0.5, borderColor: 'rgba(30,215,96,0.25)' },
   verifiedText:       { fontSize: 9, fontWeight: '700', color: '#1ED760', letterSpacing: 0.5 },
   targetActions:      { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  ledIconBtn:         { flexDirection: 'row', alignItems: 'center', gap: 4, padding: 6 },
-  ledDot:             { width: 8, height: 8, borderRadius: 4 },
+  identifyBtn:        { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.07)' },
+  identifyText:       { color: 'rgba(255,255,255,0.7)', fontSize: 12, fontWeight: '700' },
+  sectionRow:         { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  manageLink:         { fontSize: 12, fontWeight: '700', color: COLORS.primary, marginTop: 16, marginBottom: 10, paddingHorizontal: 2 },
   disconnectBtn:      { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: 'rgba(255,82,82,0.1)', borderWidth: 0.5, borderColor: 'rgba(255,82,82,0.35)', borderRadius: 20, paddingHorizontal: 12, paddingVertical: 8 },
   disconnectBtnText:  { color: '#FF5252', fontSize: 12, fontWeight: '800' },
   connectedBtn:       { backgroundColor: 'rgba(30,215,96,0.1)', borderWidth: 0.5, borderColor: 'rgba(30,215,96,0.3)', borderRadius: 20, paddingHorizontal: 14, paddingVertical: 8 },
@@ -524,18 +496,6 @@ const s = StyleSheet.create({
   connectBtn:         { backgroundColor: COLORS.primary, borderRadius: 20, paddingHorizontal: 16, paddingVertical: 9 },
   connectBtnText:     { fontSize: 12, fontWeight: '700', color: '#fff' },
 
-  ledPanel:           { borderTopWidth: 0.5, borderTopColor: 'rgba(255,255,255,0.06)', padding: 14 },
-  ledPanelHeader:     { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
-  ledPanelTitle:      { fontSize: 10, fontWeight: '700', color: 'rgba(255,255,255,0.3)', letterSpacing: 2, textTransform: 'uppercase' },
-  ledPanelClose:      { fontSize: 11, color: 'rgba(255,23,68,0.6)' },
-  ledColors:          { flexDirection: 'row', gap: 10, marginBottom: 12 },
-  ledColorDot:        { width: 28, height: 28, borderRadius: 14, borderWidth: 2, borderColor: 'transparent' },
-  ledColorDotActive:  { borderColor: '#fff' },
-  ledModes:           { flexDirection: 'row', gap: 6 },
-  ledModeBtn:         { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, backgroundColor: COLORS.background },
-  ledModeBtnActive:   { backgroundColor: COLORS.primary },
-  ledModeText:        { fontSize: 11, fontWeight: '700', color: 'rgba(255,255,255,0.35)' },
-  ledModeTextActive:  { color: '#fff' },
 
   bottomBar:          { position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: COLORS.background, borderTopWidth: 0.5, borderTopColor: 'rgba(255,255,255,0.06)', paddingHorizontal: 16, paddingBottom: 24, paddingTop: 12, gap: 8 },
   launchBtn:          { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, backgroundColor: COLORS.primary, borderRadius: 14, paddingVertical: 16 },

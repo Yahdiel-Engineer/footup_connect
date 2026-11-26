@@ -25,7 +25,8 @@ import * as Haptics from 'expo-haptics';
 import { COLORS } from '../../src/colors';
 import api from '../../src/api';
 import { updateChallengesAfterSession } from '../../src/challengeTracker';
-import { getConnectedTargets, onImpact, setGameMode } from '../../src/bleService';
+import { BLETarget, getConnectedTargets, onImpact, setGameMode, identifyTarget } from '../../src/bleService';
+import { GameEngine, LEVELS, Level, modeDuration } from '../../src/gameEngine';
 
 // ─── Helpers ──────────────────────────────────────────────
 const rgba = (hex: string, a: number) => {
@@ -39,14 +40,9 @@ const rgba = (hex: string, a: number) => {
 
 const fmt = (ms: number) => ms > 0 ? `${ms}ms` : '—';
 const fmtTime = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+const fmtDuration = (s: number) => s < 60 ? `${s} s` : s % 60 === 0 ? `${s / 60} min` : `${Math.floor(s / 60)} min ${s % 60}`;
 
-// ─── Durées par mode ──────────────────────────────────────
-const DURATIONS: Record<string, number> = {
-  'flash': 30, 'multi-rush': 45, 'force-challenge': 60,
-  'max-power': 30, 'sequence': 60, 'memory-seq': 90,
-  'fake-targets': 60, 'sprint-60': 60, 'endurance': 120,
-  'survival': 0, 'combo-king': 60,
-};
+// Durées par mode et par niveau : voir MODE_CONFIG dans src/gameEngine.ts
 
 // ─── Calcul du score ──────────────────────────────────────
 // Basé sur ce qu'on peut RÉELLEMENT mesurer via l'accéléromètre :
@@ -85,11 +81,17 @@ export default function SessionScreen() {
 
   const color      = p.color || COLORS.primary;
   const slug       = p.slug  || 'flash';
-  const totalTime  = DURATIONS[slug] ?? 60;
+  const [level, setLevel] = useState<Level>('normal');
+  const totalTime  = modeDuration(slug, level);
   const isSurvival = slug === 'survival';
   const isCombo    = slug === 'combo-king';
 
   // ── États ───────────────────────────────────────────────
+  const [instruction, setInstruction] = useState<{ text: string; sub?: string }>({ text: 'Prépare-toi…' });
+  const [feedback,    setFeedback]    = useState<{ text: string; good: boolean } | null>(null);
+  const [misses,      setMisses]      = useState(0);
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startedAt     = useRef<number>(0);
   const [phase,     setPhase]     = useState<Phase>('waiting');
   const [countdown, setCountdown] = useState(3);
   const [timeLeft,  setTimeLeft]  = useState(totalTime);
@@ -102,23 +104,41 @@ export default function SessionScreen() {
   const [savedSessionId,      setSavedSessionId]      = useState<string | null>(null);
   const [completedChallenges, setCompletedChallenges] = useState<string[]>([]);
 
-  // ── Cibles connectées : le mode exige au moins `required` cibles ──
+  // ── Cibles : le mode exige au moins `required` cibles ; on choisit celles qui jouent ──
   const required = Math.max(1, parseInt(p.min_targets || '1', 10) || 1);
-  const [connectedCount, setConnectedCount] = useState(() => getConnectedTargets().length);
-  const bleOk = connectedCount >= required;
+  const [connected, setConnected] = useState<BLETarget[]>(() => getConnectedTargets());
+  // par défaut toutes les cibles connectées jouent ; une cible qui se connecte ensuite est ajoutée
+  const [selected, setSelected] = useState<string[]>(() => getConnectedTargets().map(t => t.id));
+  const knownIds = useRef<string[]>(getConnectedTargets().map(t => t.id));
+  const connectedCount = connected.length;
+  const playing = selected.filter(id => connected.some(t => t.id === id));
+  const bleOk = playing.length >= required;
 
   useEffect(() => {
     if (phase !== 'waiting' && phase !== 'finished') return;
-    const refresh = () => setConnectedCount(getConnectedTargets().length);
+    const refresh = () => {
+      const list = getConnectedTargets();
+      const ids = list.map(t => t.id);
+      setConnected(list);
+      setSelected(prev => [
+        ...prev.filter(id => ids.includes(id)),
+        ...ids.filter(id => !knownIds.current.includes(id)),
+      ]);
+      knownIds.current = ids;
+    };
     refresh();
     const id = setInterval(refresh, 2000);
     return () => clearInterval(id);
   }, [phase]);
 
+  const toggleTarget = (id: string) => {
+    Haptics.selectionAsync();
+    setSelected(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+  };
+
   const startIfReady = () => {
-    const n = getConnectedTargets().length;
-    setConnectedCount(n);
-    if (n < required) {
+    const ids = getConnectedTargets().map(t => t.id);
+    if (selected.filter(id => ids.includes(id)).length < required) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       return false;
     }
@@ -148,6 +168,7 @@ export default function SessionScreen() {
       if (c <= 0) {
         clearInterval(countRef.current!);
         lastHit.current = Date.now();
+        startedAt.current = Date.now();
         setPhase('playing');
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       } else { setCountdown(c); }
@@ -175,55 +196,84 @@ export default function SessionScreen() {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
   }, []);
 
-  // ── Enregistrer un impact ────────────────────────────────
-  // ⬇⬇⬇  POINT D'INTÉGRATION BLE  ⬇⬇⬇
-  // Appelle cette fonction depuis ton module BLE quand l'ESP32
-  // envoie un impact. Exemple :
-  //   bleDevice.onData(data => registerHit(data.force_g, data.timestamp))
-  //
-  // forceG  : force de l'impact en g (depuis l'accéléromètre ESP32)
-  // tsMs    : timestamp de l'impact en ms (Date.now() si non fourni)
-  const registerHit = useCallback((forceG: number, tsMs?: number) => {
-    if (phase !== 'playing') return;
-    const now      = tsMs ?? Date.now();
-    const reaction = lastHit.current > 0 ? now - lastHit.current : 0;
-    lastHit.current = now;
+  // ── Message court sous la consigne (bonne frappe, raté, bonus) ──
+  const showFeedback = (text: string, good: boolean) => {
+    setFeedback({ text, good });
+    if (feedbackTimer.current) clearTimeout(feedbackTimer.current);
+    feedbackTimer.current = setTimeout(() => setFeedback(null), 1200);
+  };
 
+  // ── Bonne frappe validée par le moteur de jeu ────────────
+  // forceG : force mesurée par l'ADXL375 · reaction : temps depuis l'allumage de la cible
+  const registerHit = (forceG: number, reaction: number, fixedPoints?: number) => {
+    const now = Date.now();
+    lastHit.current = now;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
     pop(scoreAnim);
     pop(hitAnim);
 
     setCombo(c => {
       const nc  = c + 1;
-      const pts = computePoints(forceG, reaction, nc, isCombo);
+      const pts = fixedPoints ?? computePoints(forceG, reaction, nc, isCombo);
       setMaxCombo(m => Math.max(m, nc));
       setScore(s => s + pts);
       setHits(h => [...h, { timestamp: now, force_g: forceG, reaction, points: pts }]);
       return nc;
     });
-  }, [phase, isCombo]);
+    showFeedback(`+ ${forceG.toFixed(0)} g`, true);
+  };
 
-  // ── Impacts réels : chaque frappe reçue d'une cible (BLE) compte pendant la partie ──
+  const registerMiss = (label: string, penalty = 0) => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+    setCombo(0);
+    setMisses(m => m + 1);
+    if (penalty) setScore(s => Math.max(0, s - penalty));
+    showFeedback(penalty ? `${label} −${penalty}` : label, false);
+  };
+
+  const registerBonus = (points: number, label: string) => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    pop(scoreAnim);
+    setScore(s => s + points);
+    showFeedback(`${label} +${points}`, true);
+  };
+
+  // Le moteur appelle toujours la version à jour des fonctions de l'écran
+  const engineCb = useRef({ registerHit, registerMiss, registerBonus, lostLife: () => {}, setInstruction });
+
+  // ── Partie : prévenir les cibles, lancer le moteur, lui passer les impacts ──
   useEffect(() => {
     if (phase !== 'playing') return;
-    return onImpact(impact => registerHit(impact.acceleration, impact.timestamp));
-  }, [phase, registerHit]);
-
-  // ── Prévenir les cibles : LED et envoi des impacts seulement pendant la partie ──
-  useEffect(() => {
-    if (phase !== 'playing') return;
-    setGameMode(true);
-    return () => { setGameMode(false); };   // fin de partie, ou sortie de l'écran
+    // seules les cibles choisies jouent ; les autres restent éteintes et leurs frappes sont ignorées
+    const targets = getConnectedTargets().map(t => t.id).filter(id => selected.includes(id));
+    const engine = new GameEngine(slug, level, targets, {
+      onHit:         (f, r, pts) => engineCb.current.registerHit(f, r, pts),
+      onMiss:        (label, penalty) => engineCb.current.registerMiss(label, penalty),
+      onBonus:       (pts, label) => engineCb.current.registerBonus(pts, label),
+      onLifeLost:    () => engineCb.current.lostLife(),
+      onInstruction: (text, sub) => engineCb.current.setInstruction({ text, sub }),
+    });
+    let alive = true;
+    // les cibles n'acceptent les allumages qu'après "jeu:1"
+    setGameMode(true, targets).then(() => { if (alive) engine.start(); });
+    const unsubscribe = onImpact(impact => engine.handleImpact(impact));
+    return () => {
+      alive = false;
+      unsubscribe();
+      engine.stop();
+      setGameMode(false);                     // fin de partie, ou sortie de l'écran
+    };
   }, [phase]);
 
   // ── Vie perdue (mode Survie) ─────────────────────────────
-  // Appelle quand l'ESP32 signale qu'une cible a expiré
+  // Appelée par le moteur quand une cible allumée expire
   const lostLife = useCallback(() => {
     if (phase !== 'playing' || !isSurvival) return;
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     setCombo(0);
     setLives(l => { const nl = l - 1; if (nl <= 0) endSession(); return Math.max(nl, 0); });
   }, [phase, isSurvival, endSession]);
+  engineCb.current = { registerHit, registerMiss, registerBonus, lostLife, setInstruction };
 
   // ── Sauvegarder en BDD + mettre à jour les défis ─────────
   const saveSession = async () => {
@@ -239,7 +289,7 @@ export default function SessionScreen() {
       avg_force_g:   hitsArr.length ? parseFloat((hitsArr.reduce((a, b) => a + b.force_g, 0) / hitsArr.length).toFixed(2)) : 0,
       max_force_g:   hitsArr.length ? parseFloat(Math.max(...hitsArr.map(h => h.force_g)).toFixed(2)) : 0,
       avg_reaction:  hitsArr.length ? Math.round(hitsArr.filter(h => h.reaction > 0).reduce((a, b) => a + b.reaction, 0) / hitsArr.length) : 0,
-      duration_s:    totalTime > 0 ? totalTime - timeLeft : 0,
+      duration_s:    totalTime > 0 ? totalTime - timeLeft : Math.round((Date.now() - startedAt.current) / 1000),
       xp_earned:     Math.round(score / 10 + hitsArr.length * 5),
       lives_lost:    isSurvival ? 3 - lives : 0,
     };
@@ -287,9 +337,13 @@ export default function SessionScreen() {
     : totalHits >= 10 ? 'B' : 'C';
   const gradeCol = grade === 'S' ? '#FFD700' : grade === 'A' ? '#1ED760' : grade === 'B' ? color : 'rgba(255,255,255,0.3)';
 
+  // Durée affichée avant de lancer : suit le niveau choisi
+  useEffect(() => { if (phase === 'waiting') setTimeLeft(totalTime); }, [totalTime, phase]);
+
   const resetReplay = () => {
     if (!startIfReady()) return;
     setScore(0); setHits([]); setCombo(0); setMaxCombo(0); setLives(3); setTimeLeft(totalTime);
+    setMisses(0); setFeedback(null); setInstruction({ text: 'Prépare-toi…' });
     lastHit.current = 0; setSaving(false); setSavedSessionId(null);
     setPhase('countdown');
   };
@@ -312,7 +366,7 @@ export default function SessionScreen() {
       </View>
 
       {/* Infos mode */}
-      <View style={s.waitingBody}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={s.waitingBody} showsVerticalScrollIndicator={false}>
         <View style={[s.bigIcon, { backgroundColor: rgba(color, 0.1), borderColor: rgba(color, 0.3) }]}>
           <Ionicons name={p.icon as any} size={56} color={color} />
         </View>
@@ -320,13 +374,32 @@ export default function SessionScreen() {
         <Text style={s.waitingDesc}>{p.description}</Text>
 
         <View style={s.metaRow}>
-          {totalTime > 0 && <View style={s.chip}><Ionicons name="timer-outline" size={13} color={COLORS.textSecondary} /><Text style={s.chipTxt}>{totalTime}s</Text></View>}
+          {totalTime > 0 && <View style={s.chip}><Ionicons name="timer-outline" size={13} color={COLORS.textSecondary} /><Text style={s.chipTxt}>{fmtDuration(totalTime)}</Text></View>}
           {isSurvival && <View style={s.chip}><Ionicons name="heart-outline" size={13} color="#E91E63" /><Text style={[s.chipTxt, { color: '#E91E63' }]}>3 vies</Text></View>}
           <View style={s.chip}>
             <View style={s.diffRow}>
               {[1,2,3,4,5].map(i => <View key={i} style={[s.diffDot, { backgroundColor: i <= parseInt(p.difficulty) ? color : 'rgba(255,255,255,0.1)' }]} />)}
             </View>
           </View>
+        </View>
+
+        {/* Niveau : change la durée et le rythme */}
+        <View style={s.levelRow}>
+          {LEVELS.map(lv => {
+            const active = lv.id === level;
+            const d = modeDuration(slug, lv.id);
+            return (
+              <TouchableOpacity
+                key={lv.id}
+                style={[s.levelBtn, active && { backgroundColor: rgba(color, 0.2), borderColor: color }]}
+                onPress={() => { Haptics.selectionAsync(); setLevel(lv.id); }}
+                activeOpacity={0.8}
+              >
+                <Text style={[s.levelTxt, active && { color }]}>{lv.label}</Text>
+                <Text style={s.levelSub}>{d > 0 ? fmtDuration(d) : '3 vies'}</Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
 
         {/* Système de score */}
@@ -336,27 +409,57 @@ export default function SessionScreen() {
           <View style={s.scoreRow}><Ionicons name="fitness" size={14} color="#E040FB" /><Text style={s.scoreRowTxt}>Force → frappe forte = +points</Text></View>
           {isCombo && <View style={s.scoreRow}><Ionicons name="flame" size={14} color="#FF9800" /><Text style={s.scoreRowTxt}>Combo → enchaînement = jusqu'à ×3</Text></View>}
         </View>
-      </View>
+      </ScrollView>
 
       {/* Statut BLE */}
       <View style={[s.bleCard, { borderColor: bleOk ? 'rgba(30,215,96,0.3)' : rgba(color, 0.3) }]}>
         <View style={[s.bleDot, { backgroundColor: bleOk ? '#1ED760' : '#FF6D00' }]} />
         <View style={{ flex: 1 }}>
           <Text style={[s.bleTitle, { color: bleOk ? '#1ED760' : '#FF6D00' }]}>
-            {connectedCount}/{required} cible{required > 1 ? 's' : ''} connectée{required > 1 ? 's' : ''}
+            {connectedCount > required
+              ? `${playing.length} cible${playing.length > 1 ? 's' : ''} choisie${playing.length > 1 ? 's' : ''} sur ${connectedCount}`
+              : `${connectedCount}/${required} cible${required > 1 ? 's' : ''} connectée${required > 1 ? 's' : ''}`}
           </Text>
           <Text style={s.bleSub}>
             {bleOk
               ? 'Les impacts seront détectés automatiquement'
-              : `Ce mode demande au moins ${required} cible${required > 1 ? 's' : ''}. Connecte-${required > 1 ? 'les' : 'la'} depuis l'accueil.`}
+              : connectedCount >= required
+                ? `Choisis au moins ${required} cible${required > 1 ? 's' : ''} pour ce mode.`
+                : `Ce mode demande au moins ${required} cible${required > 1 ? 's' : ''}. Connecte-${required > 1 ? 'les' : 'la'} depuis l'accueil.`}
           </Text>
         </View>
-        {!bleOk && (
+        {connectedCount < required && (
           <TouchableOpacity style={[s.connectBtn, { borderColor: rgba(color, 0.5) }]} onPress={() => router.push('/(app)/(tabs)')}>
             <Text style={[s.connectBtnTxt, { color }]}>Connecter</Text>
           </TouchableOpacity>
         )}
       </View>
+
+      {/* Choix des cibles : seulement s'il y a plus de cibles connectées que nécessaire */}
+      {connectedCount > required && (
+        <View style={s.pickCard}>
+          <Text style={s.pickTitle}>CIBLES UTILISÉES</Text>
+          {connected.map(t => {
+            const on = selected.includes(t.id);
+            return (
+              <View key={t.id} style={s.pickRow}>
+                <TouchableOpacity style={s.pickMain} onPress={() => toggleTarget(t.id)} activeOpacity={0.7}>
+                  <Ionicons name={on ? 'checkbox' : 'square-outline'} size={22} color={on ? color : 'rgba(255,255,255,0.35)'} />
+                  <Text style={[s.pickName, !on && { color: 'rgba(255,255,255,0.4)' }]} numberOfLines={1}>{t.name}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={s.identifyBtn}
+                  onPress={() => { Haptics.selectionAsync(); identifyTarget(t.id); }}
+                  accessibilityLabel={`Faire clignoter ${t.name}`}
+                >
+                  <Ionicons name="flashlight-outline" size={14} color="rgba(255,255,255,0.6)" />
+                  <Text style={s.identifyTxt}>Repérer</Text>
+                </TouchableOpacity>
+              </View>
+            );
+          })}
+        </View>
+      )}
 
       {/* Bouton lancer */}
       <TouchableOpacity
@@ -366,7 +469,7 @@ export default function SessionScreen() {
       >
         <Ionicons name={bleOk ? 'play' : 'lock-closed'} size={22} color={bleOk ? '#fff' : 'rgba(255,255,255,0.4)'} />
         <Text style={[s.launchBtnTxt, !bleOk && { color: 'rgba(255,255,255,0.4)' }]}>
-          {bleOk ? 'LANCER' : `${required - connectedCount} CIBLE${required - connectedCount > 1 ? 'S' : ''} MANQUANTE${required - connectedCount > 1 ? 'S' : ''}`}
+          {bleOk ? 'LANCER' : `${required - playing.length} CIBLE${required - playing.length > 1 ? 'S' : ''} MANQUANTE${required - playing.length > 1 ? 'S' : ''}`}
         </Text>
       </TouchableOpacity>
     </SafeAreaView>
@@ -462,31 +565,27 @@ export default function SessionScreen() {
         </View>
       </View>
 
-      {/* Zone centrale — Attente ESP32 ou dernier impact */}
+      {/* Zone centrale — consigne du mode + retour sur la dernière frappe */}
       <View style={[s.centerZone, { borderColor: rgba(color, 0.2) }]}>
-        {totalHits === 0 ? (
-          <>
-            <View style={[s.pulseRing, { borderColor: rgba(color, 0.3) }]} />
-            <Ionicons name="hardware-chip-outline" size={36} color={rgba(color, 0.4)} />
-            <Text style={[s.waitTxt, { color: rgba(color, 0.5) }]}>En attente d'un impact…</Text>
-            <Text style={s.waitSub}>L'ESP32 détectera automatiquement tes frappes</Text>
-          </>
-        ) : (
-          <>
-            <Text style={[s.lastHitForce, { color }]}>{hits[hits.length - 1]?.force_g.toFixed(1)}g</Text>
-            <Text style={s.lastHitLbl}>DERNIÈRE FRAPPE</Text>
-            {hits[hits.length - 1]?.reaction > 0 && (
-              <Text style={s.lastHitReact}>{hits[hits.length - 1]?.reaction}ms de réaction</Text>
-            )}
-          </>
+        <Text style={[s.instrTxt, { color }]}>{instruction.text}</Text>
+        {!!instruction.sub && <Text style={s.instrSub}>{instruction.sub}</Text>}
+        {feedback && (
+          <Text style={[s.feedbackTxt, { color: feedback.good ? '#1ED760' : '#FF5252' }]}>{feedback.text}</Text>
+        )}
+        {totalHits > 0 && (
+          <Text style={s.lastHitReact}>
+            Dernière frappe : {hits[hits.length - 1]?.force_g.toFixed(1)} g
+            {hits[hits.length - 1]?.reaction > 0 ? ` · ${hits[hits.length - 1]?.reaction} ms` : ''}
+          </Text>
         )}
       </View>
 
-      {/* Combo en bas */}
+      {/* Combo et ratés en bas */}
       <View style={s.bottomRow}>
         <View style={s.bottomStat}>
           <Ionicons name="flame-outline" size={14} color="rgba(255,255,255,0.3)" />
           <Text style={s.bottomStatTxt}>Meilleur combo : <Text style={{ color: '#FF9800' }}>×{maxCombo}</Text></Text>
+          <Text style={s.bottomStatTxt}>   Ratés : <Text style={{ color: '#FF5252' }}>{misses}</Text></Text>
         </View>
       </View>
     </SafeAreaView>
@@ -614,7 +713,7 @@ const s = StyleSheet.create({
   backBtn:       { width: 40, height: 40, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.07)', alignItems: 'center', justifyContent: 'center' },
   modeChip:      { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, borderWidth: 1 },
   modeChipTxt:   { fontSize: 13, fontWeight: '800', letterSpacing: 0.5 },
-  waitingBody:   { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 28 },
+  waitingBody:   { flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 28, paddingVertical: 12 },
   bigIcon:       { width: 100, height: 100, borderRadius: 30, borderWidth: 2, alignItems: 'center', justifyContent: 'center', marginBottom: 20 },
   waitingTitle:  { fontSize: 24, fontWeight: '900', color: '#fff', textAlign: 'center', marginBottom: 8 },
   waitingDesc:   { fontSize: 14, color: 'rgba(255,255,255,0.4)', textAlign: 'center', lineHeight: 21, marginBottom: 20 },
@@ -666,6 +765,20 @@ const s = StyleSheet.create({
   lastHitForce:{ fontSize: 56, fontWeight: '900' },
   lastHitLbl: { fontSize: 10, color: 'rgba(255,255,255,0.3)', fontWeight: '800', letterSpacing: 3 },
   lastHitReact:{ fontSize: 13, color: 'rgba(255,255,255,0.35)', fontWeight: '600' },
+  instrTxt:   { fontSize: 26, fontWeight: '900', textAlign: 'center', paddingHorizontal: 16 },
+  instrSub:   { fontSize: 14, color: 'rgba(255,255,255,0.45)', fontWeight: '700', textAlign: 'center' },
+  feedbackTxt:{ fontSize: 18, fontWeight: '900', marginTop: 4 },
+  levelRow:   { flexDirection: 'row', gap: 8, marginBottom: 18, width: '100%' },
+  pickCard:   { marginHorizontal: 20, marginBottom: 12, padding: 12, borderRadius: 16, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', backgroundColor: 'rgba(255,255,255,0.03)', gap: 6 },
+  pickTitle:  { fontSize: 10, fontWeight: '800', color: 'rgba(255,255,255,0.3)', letterSpacing: 2, marginBottom: 2 },
+  pickRow:    { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  pickMain:   { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 6 },
+  pickName:   { flex: 1, fontSize: 14, fontWeight: '700', color: '#fff' },
+  identifyBtn:{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10, backgroundColor: 'rgba(255,255,255,0.07)' },
+  identifyTxt:{ fontSize: 11, fontWeight: '700', color: 'rgba(255,255,255,0.6)' },
+  levelBtn:   { flex: 1, alignItems: 'center', paddingVertical: 10, borderRadius: 14, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(255,255,255,0.04)' },
+  levelTxt:   { fontSize: 13, fontWeight: '800', color: 'rgba(255,255,255,0.6)' },
+  levelSub:   { fontSize: 11, fontWeight: '600', color: 'rgba(255,255,255,0.35)', marginTop: 2 },
   bottomRow:  { paddingHorizontal: 20, paddingVertical: 14 },
   bottomStat: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   bottomStatTxt:{ fontSize: 12, color: 'rgba(255,255,255,0.3)', fontWeight: '600' },

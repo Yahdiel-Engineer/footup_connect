@@ -149,6 +149,19 @@ export default function SettingsScreen() {
           />
         </View>
 
+        {/* ── CIBLES ── */}
+        <Text style={s.sectionTitle}>CIBLES</Text>
+        <View style={s.card}>
+          <Row
+            icon="radio-outline"
+            iconColor={COLORS.primary}
+            label="Gérer mes cibles"
+            subtitle="Repérer, renommer, connecter ou libérer"
+            onPress={() => router.push('/(app)/targets' as any)}
+            last
+          />
+        </View>
+
         {/* ── CONFIDENTIALITÉ ── */}
         <Text style={s.sectionTitle}>CONFIDENTIALITÉ</Text>
         <View style={s.card}>

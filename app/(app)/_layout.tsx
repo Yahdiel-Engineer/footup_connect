@@ -15,6 +15,7 @@ export default function AppLayout() {
       <Stack.Screen name="search-users" />
       <Stack.Screen name="leaderboard" />
       <Stack.Screen name="settings" />
+      <Stack.Screen name="targets" />
       <Stack.Screen name="session-detail" />
       <Stack.Screen name="share-session" />
     </Stack>

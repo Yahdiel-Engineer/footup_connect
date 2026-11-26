@@ -9,9 +9,13 @@
 //   - nom Bluetooth "FootUp-Cible-XX" (NUMERO_CIBLE, a changer pour chaque cible)
 //   - tirs (seuil SEUIL_G) comptes et envoyes a l'application UNIQUEMENT pendant
 //     une partie : l'application ecrit "jeu:1" / "jeu:0" sur la caracteristique ff02
+//   - pendant une partie, l'application allume les cibles ("#RRGGBB:mode:lum", "off")
+//     pour les modes Flash, Sequence, Memoire, Fausses cibles...
+//   - gestion depuis l'application : "identifier" (clignote en blanc 3 s),
+//     "nom:..." (nouveau nom Bluetooth garde en memoire, la cible redemarre)
 //   - l'anneau ne s'allume que pendant une partie
 //     (sauf animation d'allumage, clignotement bleu d'attente d'appairage,
-//      flash vert de connexion et clignotement rouge d'extinction)
+//      flash vert de connexion, identification et clignotement rouge d'extinction)
 //   - marche / veille par 3 tapes sur la cible (seuil SEUIL_REVEIL_G)
 //   - veille automatique apres INACTIVITE_MS sans connexion
 //   - puissance Bluetooth reglable (PUISSANCE_BLE)
@@ -42,7 +46,11 @@
 static const BLEUUID SERVICE_UUID("0000ff00-0000-1000-8000-00805f9b34fb");
 static const BLEUUID CHAR_SENSOR_UUID("0000ff01-0000-1000-8000-00805f9b34fb");
 static const BLEUUID CHAR_PAIRING_UUID("0000abcd-0000-1000-8000-00805f9b34fb");
-// Commandes de l'application (ecriture) : "jeu:1" = debut de partie, "jeu:0" = fin de partie
+// Commandes de l'application (ecriture) :
+//   "jeu:1" = debut de partie, "jeu:0" = fin de partie
+//   "#RRGGBB:mode:luminosite" = allumer la cible (mode static / blink / pulse / off, luminosite 0-100)
+//   "off" = eteindre la cible
+//   Les commandes d'allumage ne sont acceptees que pendant une partie.
 static const BLEUUID CHAR_COMMANDE_UUID("0000ff02-0000-1000-8000-00805f9b34fb");
 // Numero de la cible : changer ici avant de televerser sur chaque cible
 #define NUMERO_CIBLE      "01"                       // "01" pour la cible 1, "02" pour la cible 2...
@@ -54,9 +62,10 @@ static const BLEUUID CHAR_COMMANDE_UUID("0000ff02-0000-1000-8000-00805f9b34fb");
 #define PUISSANCE_BLE  9
 
 // --- Impacts (pendant une partie) ---
-#define SEUIL_G        4.0    // seuil de detection d'un tir (en g) - ignore air et manipulation ; compte seulement pendant une partie
+#define SEUIL_G        12.0   // seuil de detection d'un tir (en g) - compte seulement pendant une partie
 #define MASSE_BALLON   0.23   // kg
-#define ANTI_REBOND    2000   // ms entre deux impacts
+#define ANTI_REBOND    500    // ms entre deux impacts (filtre les rebonds d'une meme frappe ; 2000 bridait les modes rapides)
+#define FLASH_IMPACT_MS 400   // duree d'affichage de la force d'un tir, puis retour a l'allumage demande par l'application
 #define DUREE_PIC_MS   30     // duree pendant laquelle on cherche le pic apres detection
 #define PIC_MAX_G      100.0  // pic qui correspond a "anneau tout rouge"
 
@@ -90,6 +99,23 @@ volatile bool flashConnexion = false;
 volatile bool vientDeSeDeconnecter = false;
 volatile bool partieEnCours = false;     // vrai uniquement pendant un mode de jeu lance depuis l'application
 volatile bool finDePartie = false;       // demande d'extinction de l'anneau (geree dans loop())
+// Allumage demande par l'application (ecrit par la tache BLE, applique dans loop())
+volatile bool nouvelleCommandeLED = false;
+volatile uint32_t couleurDemandee = 0;
+volatile uint8_t modeDemande = 0;        // 0 eteint, 1 fixe, 2 clignote, 3 pulse
+volatile uint8_t lumDemandee = 100;      // 0 a 100 %
+uint32_t couleurLED = 0;                 // allumage en cours
+uint8_t modeLED = 0;
+uint8_t lumLED = 100;
+bool flashImpactActif = false;           // affichage de la force d'un tir en cours
+unsigned long finFlashImpact = 0;
+// Gestion de la cible depuis l'application (ecran "Mes cibles")
+volatile bool demandeIdentification = false;   // "identifier" : clignotement blanc 3 s
+unsigned long finIdentification = 0;
+bool identificationActive = false;
+volatile bool demandeRenommage = false;        // "nom:..." : enregistre le nom puis redemarre
+char nouveauNom[33] = "";
+String nomCible = BLE_NAME;                     // nom Bluetooth reel (lu au demarrage)
 unsigned long dernierImpact = 0;
 bool ledsOn = false;
 unsigned long tempsAllumage = 0;
@@ -189,8 +215,32 @@ void afficherImpact(float pic) {
   float t = constrain((pic - SEUIL_G) / (PIC_MAX_G - SEUIL_G), 0.0, 1.0);
   uint16_t teinte = (uint16_t)(21845 * (1.0 - t));   // 21845 = vert, 0 = rouge
   remplir(anneau.gamma32(anneau.ColorHSV(teinte)));
-  ledsOn = true;
-  tempsAllumage = millis();
+  // affichage court : loop() remet ensuite l'allumage demande par l'application
+  flashImpactActif = true;
+  finFlashImpact = millis() + FLASH_IMPACT_MS;
+}
+
+// Allumage demande par l'application (couleurLED / modeLED / lumLED).
+// forcer = redessiner meme si rien n'a change (nouvelle commande, fin du flash d'impact).
+void afficherCommande(unsigned long now, bool forcer) {
+  static uint8_t dernierNiveau = 255;
+  static unsigned long dernierRendu = 0;
+  uint8_t niveau;
+  if (modeLED == 0)      niveau = 0;
+  else if (modeLED == 1) niveau = 255;
+  else if (modeLED == 2) niveau = (now % 500) < 250 ? 255 : 0;                       // clignote 2 fois / s
+  else {                                                                              // pulse (1,2 s)
+    if (!forcer && now - dernierRendu < 20) return;                                   // ~50 images / s suffisent
+    float ph = (now % 1200) / 1200.0;
+    niveau = (uint8_t)(40 + 215 * (0.5 - 0.5 * cos(2 * PI * ph)));
+  }
+  if (!forcer && niveau == dernierNiveau) return;
+  dernierNiveau = niveau;
+  dernierRendu = now;
+  uint16_t k = (uint16_t)niveau * lumLED / 100;                                       // 0 a 255
+  uint8_t r = (couleurLED >> 16) & 0xFF, g = (couleurLED >> 8) & 0xFF, b = couleurLED & 0xFF;
+  if (k == 0) { anneau.clear(); anneau.show(); }
+  else        remplir(anneau.Color(r * k / 255, g * k / 255, b * k / 255));
 }
 
 // Jeu de lumiere a l'allumage : arc-en-ciel qui tourne 2 fois, puis flash vert
@@ -292,6 +342,32 @@ String getOrCreateToken() {
   return token;
 }
 
+// Nom Bluetooth : celui choisi depuis l'application (commande "nom:..."), sinon BLE_NAME
+String lireNomCible() {
+  preferences.begin("footup", true);
+  String nom = preferences.getString("nom", BLE_NAME);
+  preferences.end();
+  return nom.length() ? nom : String(BLE_NAME);
+}
+
+// Nettoie le nom envoye par l'application : lettres, chiffres, espace, - et _.
+// Le prefixe "FootUp-" est garde (l'application ne retrouve que les noms contenant "footup")
+// et le nom complet fait 20 caracteres max pour tenir dans l'annonce Bluetooth (31 octets).
+String normaliserNom(String brut) {
+  String propre = "";
+  for (size_t i = 0; i < brut.length(); i++) {
+    char c = brut[i];
+    if (isalnum((unsigned char)c) || c == ' ' || c == '-' || c == '_') propre += c;
+  }
+  propre.trim();
+  if (propre.length() == 0) return "";                       // vide = retour au nom d'origine
+  String bas = propre; bas.toLowerCase();
+  if (bas.startsWith("footup")) { propre = propre.substring(0, 20); propre.trim(); return propre; }
+  propre = propre.substring(0, 13);
+  propre.trim();
+  return String("FootUp-") + propre;
+}
+
 void sendImpactBLE(float acc, float force, float v, float x, float y, float z) {
   if (!deviceConnected) return;
   StaticJsonDocument<256> doc;
@@ -314,7 +390,8 @@ void setup() {
   // Laisse au PC le temps d'ouvrir le moniteur serie (USB natif), sans bloquer sur batterie
   unsigned long t0 = millis();
   while (!Serial && millis() - t0 < 1500) delay(10);
-  Serial.printf("\n=== " BLE_NAME " : demarrage (cause reveil %d) ===\n", (int)esp_sleep_get_wakeup_cause());
+  nomCible = lireNomCible();
+  Serial.printf("\n=== %s : demarrage (cause reveil %d) ===\n", nomCible.c_str(), (int)esp_sleep_get_wakeup_cause());
 
   // Libere le fil de l'anneau maintenu a 0 V pendant la veille
   pinMode(LED_PIN, OUTPUT);
@@ -339,7 +416,7 @@ void setup() {
   pairingToken = getOrCreateToken();
 
   // Le BLE demarre en premier : la cible reste visible meme sans capteur
-  BTStatus st = BLE.begin(BLE_NAME);
+  BTStatus st = BLE.begin(nomCible);
   if (!st) Serial.printf("Echec BLE.begin (%s)\n", st.toString());
   BLE.setPower(PUISSANCE_BLE);
   server = BLE.createServer();
@@ -366,18 +443,40 @@ void setup() {
       partieEnCours = cmd.endsWith("1");
       if (!partieEnCours) finDePartie = true;
       Serial.printf("Commande application : %s\n", partieEnCours ? "debut de partie" : "fin de partie");
+    } else if (cmd == "identifier") {
+      demandeIdentification = true;        // accepte meme hors partie : c'est l'utilisateur qui le demande
+    } else if (cmd.startsWith("nom:")) {
+      String nom = cmd.substring(4);
+      strncpy(nouveauNom, nom.c_str(), sizeof(nouveauNom) - 1);
+      nouveauNom[sizeof(nouveauNom) - 1] = '\0';
+      demandeRenommage = true;             // enregistre et redemarre depuis loop()
+    } else if (cmd.startsWith("#") || cmd == "off") {
+      if (!partieEnCours) return;          // hors partie, l'anneau reste eteint
+      uint32_t couleur = 0;
+      uint8_t mode = 0, lum = 100;
+      if (cmd.startsWith("#") && cmd.length() >= 7) {
+        couleur = strtoul(cmd.substring(1, 7).c_str(), nullptr, 16);
+        int p1 = cmd.indexOf(':');
+        int p2 = p1 >= 0 ? cmd.indexOf(':', p1 + 1) : -1;
+        String m = p1 >= 0 ? cmd.substring(p1 + 1, p2 >= 0 ? p2 : cmd.length()) : String("static");
+        if (p2 >= 0) lum = (uint8_t)constrain(cmd.substring(p2 + 1).toInt(), 0, 100);
+        mode = m == "off" ? 0 : m == "blink" ? 2 : m == "pulse" ? 3 : 1;
+      }
+      couleurDemandee = couleur;
+      modeDemande = mode;
+      lumDemandee = lum;
+      nouvelleCommandeLED = true;          // applique dans loop() (l'anneau n'est pilote que depuis loop)
     }
-    // les autres commandes (ex. "#RRGGBB:mode:luminosite") sont ignorees pour l'instant
   });
   st = server.start();                // obligatoire en 4.x
   if (!st) Serial.printf("Echec server.start (%s)\n", st.toString());
   BLEAdvertising adv = BLE.getAdvertising();
   adv.addServiceUUID(SERVICE_UUID);
-  adv.setName(BLE_NAME);               // nom visible lors du scan de l'application
+  adv.setName(nomCible);               // nom visible lors du scan de l'application
   adv.setScanResponse(true);
   st = adv.start();
   if (!st) Serial.printf("Echec advertising (%s)\n", st.toString());
-  Serial.println("BLE pret : " BLE_NAME);
+  Serial.printf("BLE pret : %s\n", nomCible.c_str());
 
   capteurOK = initADXL();
   if (capteurOK) Serial.println("ADXL375 OK");
@@ -392,9 +491,6 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  // Extinction de l'anneau 3 s apres un impact
-  if (ledsOn && now - tempsAllumage > 3000) eteindreLEDs();
-
   // Petit flash vert quand l'application se connecte
   if (flashConnexion) {
     flashConnexion = false;
@@ -406,6 +502,8 @@ void loop() {
   // Application deconnectee : on eteint l'anneau et on relance le compteur d'inactivite
   if (vientDeSeDeconnecter) {
     vientDeSeDeconnecter = false;
+    modeLED = 0;
+    flashImpactActif = false;
     eteindreLEDs();
     flashAppairage = false;
     derniereActivite = millis();
@@ -415,7 +513,63 @@ void loop() {
   // Fin de partie demandee par l'application : on eteint l'anneau
   if (finDePartie) {
     finDePartie = false;
+    modeLED = 0;
+    flashImpactActif = false;
     eteindreLEDs();
+  }
+
+  // Allumage demande par l'application pendant une partie (modes Flash, Sequence, Memoire...)
+  if (nouvelleCommandeLED) {
+    nouvelleCommandeLED = false;
+    couleurLED = couleurDemandee;
+    modeLED = modeDemande;
+    lumLED = lumDemandee;
+    if (!flashImpactActif && !identificationActive) afficherCommande(now, true);
+  }
+
+  // "Identifier" depuis l'application : clignotement blanc rapide pendant 3 s
+  if (demandeIdentification) {
+    demandeIdentification = false;
+    identificationActive = true;
+    finIdentification = now + 3000;
+  }
+  if (identificationActive) {
+    static bool blancAllume = false;
+    if ((long)(now - finIdentification) >= 0) {
+      identificationActive = false;
+      blancAllume = false;
+      if (deviceConnected && partieEnCours) afficherCommande(now, true);
+      else eteindreLEDs();
+    } else {
+      bool allume = (now % 300) < 150;
+      if (allume != blancAllume) {
+        blancAllume = allume;
+        if (allume) remplir(anneau.Color(255, 255, 255));
+        else        { anneau.clear(); anneau.show(); }
+      }
+    }
+  } else if (deviceConnected && partieEnCours) {
+    if (flashImpactActif) {
+      if ((long)(now - finFlashImpact) >= 0) { flashImpactActif = false; afficherCommande(now, true); }
+    } else if (modeLED >= 2) {
+      afficherCommande(now, false);        // animation clignote / pulse
+    }
+  }
+
+  // Renommage depuis l'application : le nom est garde en memoire, la cible redemarre pour l'annoncer
+  if (demandeRenommage) {
+    demandeRenommage = false;
+    String nom = normaliserNom(String(nouveauNom));
+    preferences.begin("footup", false);
+    if (nom.length()) preferences.putString("nom", nom);
+    else              preferences.remove("nom");             // nom vide = nom d'origine
+    preferences.end();
+    Serial.printf("Nouveau nom : %s -> redemarrage\n", nom.length() ? nom.c_str() : BLE_NAME);
+    remplir(anneau.Color(255, 255, 255));
+    delay(300);
+    eteindreLEDs();
+    delay(200);                                                // laisse partir la reponse BLE
+    ESP.restart();
   }
 
   // En attente de l'application : la cible clignote en bleu
