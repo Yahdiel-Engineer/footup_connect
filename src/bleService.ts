@@ -74,6 +74,20 @@ const connectedDevices = new Map<string, BLETarget>();
 const dataSubscriptions = new Map<string, any>();
 const disconnectSubscriptions = new Map<string, any>();
 
+// ─── Diffusion des changements de cibles aux écrans ───
+// L'état des cibles vit ici (et non dans l'écran d'accueil) : un écran rechargé ou remonté
+// retrouve ainsi les cibles déjà connectées, et reste prévenu de leurs déconnexions.
+type TargetsListener = () => void;
+const targetsListeners = new Set<TargetsListener>();
+export function onTargetsChanged(listener: TargetsListener): () => void {
+  targetsListeners.add(listener);
+  return () => { targetsListeners.delete(listener); };
+}
+function setTarget(id: string, target: BLETarget): void {
+  connectedDevices.set(id, target);
+  targetsListeners.forEach(l => l());
+}
+
 // ─── Utilitaires ───
 function rssiToSignal(rssi: number): 'Fort' | 'Moyen' | 'Faible' {
   if (rssi > -60) return 'Fort';
@@ -201,7 +215,7 @@ export async function scanForTargets(
               pairingVerified: false,
             };
             const known = connectedDevices.get(device.id);
-            if (!known || known.state !== 'connected') connectedDevices.set(device.id, target);
+            if (!known || known.state !== 'connected') setTarget(device.id, target);
             onTargetFound(known?.state === 'connected' ? known : target);
           }
         }
@@ -257,7 +271,7 @@ export async function connectToTarget(
       }
 
       // 3. Cible connectée tout de suite (sans attendre l'API, qui peut être en veille sur Render)
-      connectedDevices.set(targetId, { ...target, state: 'connected', connected: true, pairingVerified: false });
+      setTarget(targetId, { ...target, state: 'connected', connected: true, pairingVerified: false });
       onStateChange?.(targetId, 'connected');
 
       // 4. Vraie déconnexion (cible éteinte, hors de portée…)
@@ -268,7 +282,7 @@ export async function connectToTarget(
         disconnectSubscriptions.get(targetId)?.remove?.();
         disconnectSubscriptions.delete(targetId);
         const t = connectedDevices.get(targetId);
-        if (t) connectedDevices.set(targetId, { ...t, state: 'disconnected', connected: false });
+        if (t) setTarget(targetId, { ...t, state: 'disconnected', connected: false });
         onStateChange?.(targetId, 'disconnected');
       }));
 
@@ -282,7 +296,7 @@ export async function connectToTarget(
           await disconnectTarget(targetId, onStateChange);
         } else if (verdict === 'ok') {
           const t = connectedDevices.get(targetId);
-          if (t) connectedDevices.set(targetId, { ...t, pairingVerified: true });
+          if (t) setTarget(targetId, { ...t, pairingVerified: true });
         }
       });
 
@@ -326,7 +340,7 @@ export async function disconnectTarget(
 
   const target = connectedDevices.get(targetId);
   if (target) {
-    connectedDevices.set(targetId, { ...target, state: 'disconnected', connected: false });
+    setTarget(targetId, { ...target, state: 'disconnected', connected: false });
   }
   onStateChange?.(targetId, 'disconnected');
 }
@@ -357,7 +371,7 @@ function startRealDataMonitoring(
           timestamp: Date.now(),
         };
         const t = connectedDevices.get(targetId);
-        if (t) connectedDevices.set(targetId, { ...t, lastData: { ...impact } });
+        if (t) setTarget(targetId, { ...t, lastData: { ...impact } });
         onDataReceived?.(targetId, impact);
         impactListeners.forEach(l => l(impact));
       } catch (e) {
@@ -375,6 +389,32 @@ export function getConnectedTargets(): BLETarget[] {
 
 export function getAllDiscoveredTargets(): BLETarget[] {
   return Array.from(connectedDevices.values());
+}
+
+// ─── Reprise des cibles déjà connectées ───
+// Une cible connectée n'émet plus : un nouveau scan ne la retrouve pas. Après un redémarrage
+// de l'application, on récupère donc auprès du téléphone les cibles FootUp encore connectées
+// et on se réabonne à leurs impacts (sans les déconnecter).
+export async function restoreConnectedTargets(): Promise<BLETarget[]> {
+  if (!isBLEAvailable()) return getConnectedTargets();
+  try {
+    const devices: any[] = await BleManager.connectedDevices([SERVICE_UUID]);
+    for (const d of devices) {
+      if (connectedDevices.get(d.id)?.state === 'connected') continue;
+      const name: string = d.name || d.localName || 'FootUp';
+      if (!name.toLowerCase().includes('footup')) continue;
+      setTarget(d.id, {
+        id: d.id, name, rssi: d.rssi || -60, state: 'available', connected: false,
+        signal: rssiToSignal(d.rssi || -60), battery: 0,
+        ledColor: '#FF1744', ledMode: 'static', ledBrightness: 100,
+        isReal: true, pairingVerified: false,
+      });
+      await connectToTarget(d.id);   // déjà connectée : se contente de rebrancher l'écoute
+    }
+  } catch (e) {
+    console.log('Reprise des cibles connectées impossible :', e);
+  }
+  return getConnectedTargets();
 }
 
 // ─── LED ───
@@ -398,8 +438,23 @@ export async function configureLED(
       return false;
     }
   }
-  connectedDevices.set(targetId, { ...target, ledColor: color, ledMode: mode, ledBrightness: brightness });
+  setTarget(targetId, { ...target, ledColor: color, ledMode: mode, ledBrightness: brightness });
   return true;
+}
+
+// ─── Partie en cours ───
+// Prévient toutes les cibles connectées du début ("jeu:1") ou de la fin ("jeu:0") d'une partie.
+// Hors partie, le firmware n'allume pas l'anneau et n'envoie pas les impacts.
+export async function setGameMode(active: boolean): Promise<void> {
+  if (!isBLEAvailable()) return;
+  const cmd = toBase64(active ? 'jeu:1' : 'jeu:0');
+  await Promise.all(getConnectedTargets().filter(t => t.isReal).map(async t => {
+    try {
+      await BleManager.writeCharacteristicWithResponseForDevice(t.id, SERVICE_UUID, CHAR_LED_UUID, cmd);
+    } catch (e) {
+      console.warn(`Commande de partie non envoyée à ${t.id} :`, e);
+    }
+  }));
 }
 
 // ─── Nettoyage ───

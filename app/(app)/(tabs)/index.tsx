@@ -9,7 +9,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import {
   BLETarget, scanForTargets, connectToTarget, disconnectTarget,
-  isBLEAvailable, requestBLEPermissions, configureLED
+  isBLEAvailable, requestBLEPermissions, configureLED,
+  getConnectedTargets, getAllDiscoveredTargets, onTargetsChanged, restoreConnectedTargets
 } from '../../../src/bleService';
 import { COLORS } from '../../../src/colors';
 import api from '../../../src/api';
@@ -41,9 +42,22 @@ export default function HomeScreen() {
   const ringAnim  = useRef(new Animated.Value(0)).current;
   const bleAvailable = isBLEAvailable();
 
+  // Recopie l'état tenu par le service BLE : les cibles connectées ne disparaissent
+  // jamais de la liste, même si l'écran est rechargé ou si un scan ne les revoit pas.
+  const syncFromService = useCallback(() => {
+    setTargets(prev => {
+      const byId = new Map(prev.map(t => [t.id, t]));
+      getAllDiscoveredTargets().forEach(t => {
+        if (t.connected || byId.has(t.id)) byId.set(t.id, { ...byId.get(t.id), ...t });
+      });
+      return Array.from(byId.values());
+    });
+  }, []);
+
+  useEffect(() => onTargetsChanged(syncFromService), [syncFromService]);
   useEffect(() => { checkPermissions(); }, []);
   // relu à chaque retour sur l'accueil (ex. nom modifié dans le profil)
-  useFocusEffect(useCallback(() => { loadUser(); }, []));
+  useFocusEffect(useCallback(() => { loadUser(); syncFromService(); }, [syncFromService]));
 
   useEffect(() => {
     if (scanning) {
@@ -82,12 +96,16 @@ export default function HomeScreen() {
 
   const checkPermissions = async () => {
     const granted = await requestBLEPermissions();
-    if (granted) handleScan();
+    if (!granted) return;
+    await restoreConnectedTargets();   // cibles restées connectées (ex. après redémarrage de l'appli)
+    syncFromService();
+    handleScan();
   };
 
   const handleScan = useCallback(() => {
     setScanning(true);
-    setTargets([]);
+    // on garde les cibles connectées : connectées, elles n'émettent plus et le scan ne les reverrait pas
+    setTargets(getConnectedTargets());
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
     scanForTargets(

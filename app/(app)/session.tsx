@@ -25,7 +25,7 @@ import * as Haptics from 'expo-haptics';
 import { COLORS } from '../../src/colors';
 import api from '../../src/api';
 import { updateChallengesAfterSession } from '../../src/challengeTracker';
-import { getConnectedTargets, onImpact } from '../../src/bleService';
+import { getConnectedTargets, onImpact, setGameMode } from '../../src/bleService';
 
 // ─── Helpers ──────────────────────────────────────────────
 const rgba = (hex: string, a: number) => {
@@ -208,6 +208,13 @@ export default function SessionScreen() {
     if (phase !== 'playing') return;
     return onImpact(impact => registerHit(impact.acceleration, impact.timestamp));
   }, [phase, registerHit]);
+
+  // ── Prévenir les cibles : LED et envoi des impacts seulement pendant la partie ──
+  useEffect(() => {
+    if (phase !== 'playing') return;
+    setGameMode(true);
+    return () => { setGameMode(false); };   // fin de partie, ou sortie de l'écran
+  }, [phase]);
 
   // ── Vie perdue (mode Survie) ─────────────────────────────
   // Appelle quand l'ESP32 signale qu'une cible a expiré
